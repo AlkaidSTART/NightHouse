@@ -41,9 +41,12 @@ import type { StoryFlags } from '../story/conditions';
 import { GroundPathGuide } from '../navigation/GroundPathGuide';
 import type { GameEventBus } from './GameEvents';
 import { DialoguePointerLockRestore } from './dialoguePointerLockRestore.ts';
+import { createPreloadGate, type PreloadGate } from './preloadGate.ts';
 import { VoiceAudioPlayer } from '../audio/VoiceAudioPlayer.ts';
 
 const AUTOSAVE_INTERVAL_MS = 5000;
+/** 启动阶段最多等待主场景 GLB 的时间（毫秒）；超时后先以灰盒放行，GLB 在后台继续加载并无缝替换。 */
+const SCENE_PRELOAD_TIMEOUT_MS = 8000;
 const EYE_HEIGHT = 1.7;
 const DOOR_INTERACTION_MIN_RADIUS = 0.6;
 const CLOCK_INTERACTABLE_ID = 'INT_prop_longcase_clock';
@@ -133,7 +136,7 @@ export class GameBootstrap {
   private poseEmitElapsed = 0;
   private lastEmittedPosition: Vec3Tuple | null = null;
   private lastEmittedYaw: number | null = null;
-  private readonly preloadPromise: Promise<void>;
+  private readonly preloadGate: PreloadGate;
   private autosaveTimer: number | null = null;
   private started = false;
   private hasEntered = false;
@@ -270,24 +273,27 @@ export class GameBootstrap {
       this.sceneManager.applyStoryFlags(state.storyFlags);
       this.updateObjectiveGuidance(state.storyFlags);
     });
-    const preloadTasks: Promise<void>[] = [];
-    if (villaGreybox.modelUrl) {
-      preloadTasks.push(
-        this.sceneManager.loadModel(villaGreybox.modelUrl).catch((error: unknown) => {
+    const sceneModelTask = villaGreybox.modelUrl
+      ? this.sceneManager.loadModel(villaGreybox.modelUrl).catch((error: unknown) => {
           console.warn('场景 GLB 加载失败，继续使用灰盒几何：', error);
-        }),
-      );
-    }
-    if (villaGreybox.characterModelUrls) {
-      preloadTasks.push(
-        this.sceneManager
-          .loadCharacterModels(villaGreybox.characterModelUrls)
+        })
+      : Promise.resolve();
+    // 角色 GLB（约 27 MB）放在主场景之后后台加载，不与主场景争抢带宽，也不阻塞「开始探索」；
+    // 玩家出生在宅邸外车道，进门前角色已由占位体兜底，加载完成后自动无缝替换。
+    const characterModelUrls = villaGreybox.characterModelUrls;
+    if (characterModelUrls) {
+      void sceneModelTask.finally(() => {
+        if (this.destroyed) {
+          return;
+        }
+        void this.sceneManager
+          .loadCharacterModels(characterModelUrls)
           .catch((error: unknown) => {
             console.warn('NPC 角色模型加载失败，继续使用占位方盒：', error);
-          }),
-      );
+          });
+      });
     }
-    this.preloadPromise = Promise.allSettled(preloadTasks).then(() => undefined);
+    this.preloadGate = createPreloadGate(sceneModelTask, SCENE_PRELOAD_TIMEOUT_MS);
     this.sceneId = scene.sceneId;
     this.doors = new DoorSystem({
       doors: villaGreybox.doors,
@@ -424,9 +430,9 @@ export class GameBootstrap {
 
     this.player.setPaused(true);
     this.app.start();
-    // 等待主场景与角色 GLB 就绪后再开放「开始探索」，避免进场后后台解析与着色器编译造成大卡顿。
-    void this.preloadPromise.then(() => {
-      if (!this.destroyed) {
+    // 等待主场景 GLB 就绪（带超时兜底）后再开放「开始探索」，避免慢网络下永久卡在载入中。
+    void this.preloadGate.promise.then((outcome) => {
+      if (!this.destroyed && outcome !== 'cancelled') {
         this.events.emit('game.ready', { sceneId: this.sceneId });
       }
     });
@@ -877,6 +883,7 @@ export class GameBootstrap {
     }
 
     this.destroyed = true;
+    this.preloadGate.cancel();
     this.dialoguePointerLockRestore.cancel();
     this.voiceAudio.dispose();
     this.groundPathGuide.destroy();
